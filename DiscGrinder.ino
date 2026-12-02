@@ -113,8 +113,6 @@ void applyStateChange() {
 }
 
 void setup() {
-  Serial.begin(115200);
-
   // 個別LEDピンの初期化
   pinMode(LED_RED_PIN, OUTPUT);
   pinMode(LED_BLUE_PIN, OUTPUT);
@@ -165,19 +163,12 @@ void loop() {
     applyStateChange();
     stallLatched = true;
     setColor(255, 0, 0);
-    Serial.print("[WARNING] Motor LOCKED at state ");
-    Serial.print(lockedState);
-    Serial.println(" -> ESC OFF. Press button to return to STANDBY.");
   }
 
   // --- RPM算出・表示 ---
   if (now - lastReportMs >= REPORT_MS) {
     lastReportMs = now;
     updateRpm();
-    Serial.print("State: ");
-    Serial.print(stepState);
-    Serial.print("  RPM: ");
-    Serial.println(rpm, 0);
   }
 
   // --- LEDアニメーション ---
