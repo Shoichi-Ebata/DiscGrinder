@@ -1,4 +1,4 @@
-// XIAO RP2040: ESC制御 + RPM計測 + ロック検知 統合スケッチ（個別3色LED版）
+// XIAO RP2040: ESC制御 + RPM計測 + ロック検知 統合スケッチ（個別3色LED版・輝度調整対応）
 // モーター: 2204 / 260KV, DC12V-1A
 // センサ  : LBR-127HLD（受光側 3.3V-6kΩ-P分岐、テープ通過でLOW）
 
@@ -13,6 +13,9 @@ const int SENSOR_PIN = 28;  // GPIO28 ➔ LBR-127HLD 受光出力
 const int LED_RED_PIN = 29;   // GPIO29 (D3) ➔ 赤LED
 const int LED_BLUE_PIN = 6;   // GPIO6  (D4) ➔ 青LED
 const int LED_GREEN_PIN = 7;  // GPIO7  (D5) ➔ 緑LED
+
+// ---------- LED明るさ設定 ----------
+const uint8_t LED_BRIGHTNESS = 64;  // 最大輝度 (0:消灯 〜 255:最大)
 
 // ---------- ESC パルス幅 (us) ----------
 const int PULSE_OFF = 1000;
@@ -52,9 +55,9 @@ void setColor(byte r, byte g, byte b) {
   if (c == lastColor) return;  // 変化がなければ書き込まない
   lastColor = c;
 
-  digitalWrite(LED_RED_PIN, r > 0 ? HIGH : LOW);
-  digitalWrite(LED_GREEN_PIN, g > 0 ? HIGH : LOW);
-  digitalWrite(LED_BLUE_PIN, b > 0 ? HIGH : LOW);
+  analogWrite(LED_RED_PIN, (r * LED_BRIGHTNESS) / 255);
+  analogWrite(LED_GREEN_PIN, (g * LED_BRIGHTNESS * 0.5) / 255);
+  analogWrite(LED_BLUE_PIN, (b * LED_BRIGHTNESS) / 255);
 }
 
 // ---------- センサ割り込み ----------
