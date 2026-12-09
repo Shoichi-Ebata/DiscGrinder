@@ -1,4 +1,4 @@
-// XIAO RP2040: ESC制御 + RPM計測 + ロック検知 統合スケッチ（個別3色LED版・輝度調整対応）
+// XIAO RP2040: ESC制御 + RPM計測 + ロック検知 統合スケッチ（個別3色LED版・輝度調整対応・ソフトスタート/ストップ対応）
 // モーター: 2204 / 260KV, DC12V-1A
 // センサ  : LBR-127HLD（受光側 3.3V-6kΩ-P分岐、テープ通過でLOW）
 
@@ -19,13 +19,19 @@ const uint8_t LED_BRIGHTNESS = 64;  // 最大輝度 (0:消灯 〜 255:最大)
 
 // ---------- ESC パルス幅 (us) ----------
 const int PULSE_OFF = 1000;
+const int PULSE_START_MIN = 1180;  // ★追加: 始動時に一気に飛ばす最小パルス幅（不感帯スキップ）
 const int PULSE_LOW = 1263;
 const int PULSE_MED = 1630;
 const int PULSE_HIGH = 2000;
 
+// ---------- スムージング（加減速）設定 ----------
+const uint32_t RAMP_INTERVAL_MS = 20;  // ESC更新周期 (20ms = 50Hz)
+const int PULSE_STEP_US = 10;          // 通常時の変化量 (弱↔中↔強、減速)
+const int PULSE_STEP_LOW_US = 18;      // ★追加: 停止→弱の加速時専用の変化量（少し強めに立ち上げる）
+
 // ---------- 計測・検知パラメータ ----------
 const uint32_t MIN_PULSE_US = 2000;     // これより短い間隔のパルスは無視（チャタリング対策）
-const uint32_t SPINUP_GRACE_MS = 1500;  // 段階切替後、この間はロック判定しない（始動待ち）
+const uint32_t SPINUP_GRACE_MS = 2000;  // ★変更: 立ち上がりが早くなったので猶予を短縮 (2500→2000)
 const uint32_t RUN_STALL_MS = 250;      // 回転中、この時間パルスが来なければロック
 const uint32_t MAX_PERIOD_US = 150000;  // 1回転が150ms超（約400RPM未満）ならロック（ガクガク対策）
 const uint32_t REPORT_MS = 500;         // RPM算出・表示の周期
@@ -37,6 +43,11 @@ int stepState = 0;
 bool lastSwState = HIGH;
 bool stallLatched = false;  // ロック停止中（ボタンで再開）
 uint32_t stateChangedMs = 0;
+
+// ESCパルス管理
+int currentPulse = PULSE_OFF;
+int targetPulse = PULSE_OFF;
+uint32_t lastRampMs = 0;
 
 // ISRで更新する変数
 volatile uint32_t pulseCnt = 0;
@@ -52,7 +63,7 @@ float rpm = 0;
 uint32_t lastColor = 0xFFFFFFFF;
 void setColor(byte r, byte g, byte b) {
   uint32_t c = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
-  if (c == lastColor) return;  // 変化がなければ書き込まない
+  if (c == lastColor) return;
   lastColor = c;
 
   analogWrite(LED_RED_PIN, (r * LED_BRIGHTNESS) / 255);
@@ -83,52 +94,76 @@ void updateRpm() {
   interrupts();
 
   if (cnt >= 2 && t1 != t0) {
-    // (n-1)区間の合計時間から平均回転数を求める（1回転1パルス）
     rpm = (float)(cnt - 1) * 60000000.0f / (float)(t1 - t0);
   } else if (millis() - lp > RUN_STALL_MS) {
     rpm = 0;
   }
-  // それ以外（低回転でパルスが1つ以下）は前回値を保持
 }
 
 // ---------- ロック判定 ----------
 bool isStalled() {
-  if (stepState == 0) return false;                               // 停止指令中は対象外
-  if (millis() - stateChangedMs < SPINUP_GRACE_MS) return false;  // 始動待ち
+  if (stepState == 0) return false;
+  if (millis() - stateChangedMs < SPINUP_GRACE_MS) return false;
   noInterrupts();
   uint32_t lp = lastPulseMs;
   uint32_t period = lastPeriodUs;
   interrupts();
-  if (millis() - lp > RUN_STALL_MS) return true;  // パルスが途絶えた
-  if (period > MAX_PERIOD_US) return true;        // 回転が極端に遅い（ガクガク）
+  if (millis() - lp > RUN_STALL_MS) return true;
+  if (period > MAX_PERIOD_US) return true;
   return false;
 }
 
-// ---------- ESC出力更新 ----------
-void applyStateChange() {
+// ---------- 目標パルス幅の設定 ----------
+void applyStateChange(bool immediate = false) {
   switch (stepState) {
-    case 0: esc.writeMicroseconds(PULSE_OFF); break;
-    case 1: esc.writeMicroseconds(PULSE_LOW); break;
-    case 2: esc.writeMicroseconds(PULSE_MED); break;
-    case 3: esc.writeMicroseconds(PULSE_HIGH); break;
+    case 0: targetPulse = PULSE_OFF; break;
+    case 1: targetPulse = PULSE_LOW; break;
+    case 2: targetPulse = PULSE_MED; break;
+    case 3: targetPulse = PULSE_HIGH; break;
   }
   stateChangedMs = millis();
+
+  if (immediate) {
+    currentPulse = targetPulse;
+    esc.writeMicroseconds(currentPulse);
+  } else if (currentPulse < PULSE_START_MIN && targetPulse > PULSE_OFF) {
+    // ★追加: 停止状態からの始動時は、回らない不感帯(1000〜1180)を一気にスキップ
+    currentPulse = PULSE_START_MIN;
+    esc.writeMicroseconds(currentPulse);
+  }
+}
+
+// ---------- パルス幅を滑らかに追従させる ----------
+void updateEscRamp(uint32_t now) {
+  if (now - lastRampMs < RAMP_INTERVAL_MS) return;
+  lastRampMs = now;
+
+  if (currentPulse == targetPulse) return;
+
+  if (currentPulse < targetPulse) {
+    // ★変更: 目標が「弱」のときだけ専用ステップ幅を使う
+    int step = (targetPulse == PULSE_LOW) ? PULSE_STEP_LOW_US : PULSE_STEP_US;
+    currentPulse += step;
+    if (currentPulse > targetPulse) currentPulse = targetPulse;
+  } else {
+    currentPulse -= PULSE_STEP_US;
+    if (currentPulse < targetPulse) currentPulse = targetPulse;
+  }
+  esc.writeMicroseconds(currentPulse);
 }
 
 void setup() {
-  // 個別LEDピンの初期化
   pinMode(LED_RED_PIN, OUTPUT);
   pinMode(LED_BLUE_PIN, OUTPUT);
   pinMode(LED_GREEN_PIN, OUTPUT);
   setColor(0, 0, 0);
 
   pinMode(SW_PIN, INPUT_PULLUP);
-  pinMode(SENSOR_PIN, INPUT);  // 外付け6kΩでプルアップ済み
+  pinMode(SENSOR_PIN, INPUT);
   attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), sensorIsr, FALLING);
 
   esc.attach(ESC_PIN, 900, 2000);
 
-  // 【初期化：赤色点滅】ESCにも停止信号を送り続ける
   for (int i = 0; i < 4; i++) {
     setColor(255, 0, 0);
     esc.writeMicroseconds(PULSE_OFF);
@@ -138,7 +173,7 @@ void setup() {
   }
 
   lastPulseMs = millis();
-  applyStateChange();  // 初期状態: 停止
+  applyStateChange(true);
 }
 
 void loop() {
@@ -148,25 +183,26 @@ void loop() {
   bool currentSwState = digitalRead(SW_PIN);
   if (lastSwState == HIGH && currentSwState == LOW) {
     if (stallLatched) {
-      // ロック停止後：まず緑のスタンバイ（停止）に戻す。次に押すと弱から始まる
       stallLatched = false;
       stepState = 0;
     } else {
       stepState = (stepState + 1) % 4;
     }
-    applyStateChange();
-    delay(50);  // チャタリング防止
+    applyStateChange(false);
+    delay(50);
   }
   lastSwState = currentSwState;
 
   // --- ロック検知：ESC停止を最優先し、即座に赤表示 ---
   if (!stallLatched && isStalled()) {
-    int lockedState = stepState;
     stepState = 0;
-    applyStateChange();
+    applyStateChange(true);
     stallLatched = true;
     setColor(255, 0, 0);
   }
+
+  // --- ESC出力のスムージング更新 ---
+  updateEscRamp(now);
 
   // --- RPM算出・表示 ---
   if (now - lastReportMs >= REPORT_MS) {
@@ -176,30 +212,29 @@ void loop() {
 
   // --- LEDアニメーション ---
   if (stallLatched) {
-    // ロック停止：赤色高速パルス
     if ((now / 150) % 2 == 0) setColor(255, 0, 0);
     else setColor(0, 0, 0);
   } else {
     switch (stepState) {
-      case 0:  // 停止：緑色常時点灯
+      case 0:
         setColor(0, 255, 0);
         break;
-      case 1:  // 弱：1秒に1回点滅（点灯100ms／消灯900msで消えている方が長い）
+      case 1:
         if ((now % 1000) < 100) setColor(0, 0, 255);
         else setColor(0, 0, 0);
         break;
       case 2:
-        {  // 中：ヘリのライト風（高速2回パルス→消灯、1秒周期）
+        {
           uint32_t t = now % 1000;
-          if (t < 80 || (t >= 160 && t < 240)) setColor(0, 0, 255);  // 点灯80ms・間80ms・点灯80ms
-          else setColor(0, 0, 0);                                    // 残りは消灯
+          if (t < 80 || (t >= 160 && t < 240)) setColor(0, 0, 255);
+          else setColor(0, 0, 0);
           break;
         }
-      case 3:  // 強：青色常時点灯
+      case 3:
         setColor(0, 0, 255);
         break;
     }
   }
 
-  delay(10);
+  delay(5);
 }
