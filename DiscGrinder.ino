@@ -1,4 +1,5 @@
-// XIAO RP2040: ESC制御 + RPM計測 + ロック検知 統合スケッチ（個別3色LED版・輝度調整対応・ソフトスタート/ストップ対応）
+// XIAO RP2040: ESC制御 + RPM計測 + ロック検知 統合スケッチ
+// 操作仕様: 案3（安全最優先型：長押し1.0秒ON / 短押し速度ループ / 長押し0.8秒即OFF）
 // モーター: 2204 / 260KV, DC12V-1A
 // センサ  : LBR-127HLD（受光側 3.3V-6kΩ-P分岐、テープ通過でLOW）
 
@@ -19,7 +20,7 @@ const uint8_t LED_BRIGHTNESS = 64;  // 最大輝度 (0:消灯 〜 255:最大)
 
 // ---------- ESC パルス幅 (us) ----------
 const int PULSE_OFF = 1000;
-const int PULSE_START_MIN = 1180;  // ★追加: 始動時に一気に飛ばす最小パルス幅（不感帯スキップ）
+const int PULSE_START_MIN = 1180;  // 始動時に一気に飛ばす最小パルス幅（不感帯スキップ）
 const int PULSE_LOW = 1263;
 const int PULSE_MED = 1630;
 const int PULSE_HIGH = 2000;
@@ -27,22 +28,34 @@ const int PULSE_HIGH = 2000;
 // ---------- スムージング（加減速）設定 ----------
 const uint32_t RAMP_INTERVAL_MS = 20;  // ESC更新周期 (20ms = 50Hz)
 const int PULSE_STEP_US = 10;          // 通常時の変化量 (弱↔中↔強、減速)
-const int PULSE_STEP_LOW_US = 18;      // ★追加: 停止→弱の加速時専用の変化量（少し強めに立ち上げる）
+const int PULSE_STEP_LOW_US = 18;      // 停止→弱の加速時専用の変化量
+
+// ---------- ボタン操作・長押し判定パラメータ ----------
+const uint32_t DEBOUNCE_MS = 30;         // チャタリング除去時間
+const uint32_t LONG_PRESS_ON_MS = 1000;  // 停止中：始動に必要な長押し時間 (1.0秒)
+const uint32_t LONG_PRESS_OFF_MS = 800;  // 運転中：停止に必要な長押し時間 (0.8秒)
 
 // ---------- 計測・検知パラメータ ----------
 const uint32_t MIN_PULSE_US = 2000;     // これより短い間隔のパルスは無視（チャタリング対策）
-const uint32_t SPINUP_GRACE_MS = 2000;  // ★変更: 立ち上がりが早くなったので猶予を短縮 (2500→2000)
+const uint32_t SPINUP_GRACE_MS = 2000;  // 始動直後のロック検知猶予時間
 const uint32_t RUN_STALL_MS = 250;      // 回転中、この時間パルスが来なければロック
-const uint32_t MAX_PERIOD_US = 150000;  // 1回転が150ms超（約400RPM未満）ならロック（ガクガク対策）
+const uint32_t MAX_PERIOD_US = 150000;  // 1回転が150ms超（約400RPM未満）ならロック
 const uint32_t REPORT_MS = 500;         // RPM算出・表示の周期
 
 Servo esc;
 
 // 状態管理: 0=停止, 1=弱, 2=中, 3=強
 int stepState = 0;
-bool lastSwState = HIGH;
-bool stallLatched = false;  // ロック停止中（ボタンで再開）
+bool stallLatched = false;  // ロック停止中
 uint32_t stateChangedMs = 0;
+
+// ボタン管理（ノンブロッキング）
+bool swStableState = HIGH;
+bool swLastRawState = HIGH;
+uint32_t swLastDebounceMs = 0;
+uint32_t swPressStartMs = 0;
+bool isPressing = false;
+bool longPressHandled = false;  // 長押し確定後の離し誤爆防止フラグ
 
 // ESCパルス管理
 int currentPulse = PULSE_OFF;
@@ -67,7 +80,7 @@ void setColor(byte r, byte g, byte b) {
   lastColor = c;
 
   analogWrite(LED_RED_PIN, (r * LED_BRIGHTNESS) / 255);
-  analogWrite(LED_GREEN_PIN, (g * LED_BRIGHTNESS * 0.5) / 255);
+  analogWrite(LED_GREEN_PIN, (g * LED_BRIGHTNESS * 0.2) / 255);
   analogWrite(LED_BLUE_PIN, (b * LED_BRIGHTNESS) / 255);
 }
 
@@ -127,7 +140,7 @@ void applyStateChange(bool immediate = false) {
     currentPulse = targetPulse;
     esc.writeMicroseconds(currentPulse);
   } else if (currentPulse < PULSE_START_MIN && targetPulse > PULSE_OFF) {
-    // ★追加: 停止状態からの始動時は、回らない不感帯(1000〜1180)を一気にスキップ
+    // 停止状態からの始動時は、回らない不感帯(1000〜1180)を一気にスキップ
     currentPulse = PULSE_START_MIN;
     esc.writeMicroseconds(currentPulse);
   }
@@ -141,7 +154,6 @@ void updateEscRamp(uint32_t now) {
   if (currentPulse == targetPulse) return;
 
   if (currentPulse < targetPulse) {
-    // ★変更: 目標が「弱」のときだけ専用ステップ幅を使う
     int step = (targetPulse == PULSE_LOW) ? PULSE_STEP_LOW_US : PULSE_STEP_US;
     currentPulse += step;
     if (currentPulse > targetPulse) currentPulse = targetPulse;
@@ -150,6 +162,68 @@ void updateEscRamp(uint32_t now) {
     if (currentPulse < targetPulse) currentPulse = targetPulse;
   }
   esc.writeMicroseconds(currentPulse);
+}
+
+// ---------- ボタン入力処理（長押しON / 短押し切替 / 長押し即OFF） ----------
+void handleButton(uint32_t now) {
+  bool rawState = digitalRead(SW_PIN);
+
+  // チャタリング除去
+  if (rawState != swLastRawState) {
+    swLastDebounceMs = now;
+  }
+  swLastRawState = rawState;
+
+  if ((now - swLastDebounceMs) < DEBOUNCE_MS) {
+    return;
+  }
+
+  // 状態変化の検出（エッジ判定）
+  if (rawState != swStableState) {
+    swStableState = rawState;
+
+    if (swStableState == LOW) {
+      // 【押下開始】
+      isPressing = true;
+      swPressStartMs = now;
+      longPressHandled = false;
+    } else {
+      // 【ボタンを離した】
+      isPressing = false;
+
+      // 長押しが既に成立していた場合は、離した時の短押し処理をスキップ
+      if (!longPressHandled) {
+        if (stallLatched) {
+          // ロック異常中：短押しで安全に解除（停止状態へ戻る）
+          stallLatched = false;
+          stepState = 0;
+          applyStateChange(true);
+        } else if (stepState > 0) {
+          // 運転中：短押しで速度ループ (1:弱 → 2:中 → 3:強 → 1:弱)
+          stepState = (stepState % 3) + 1;
+          applyStateChange(false);
+        }
+        // ※停止中(stepState == 0)の短押しは無視（誤作動防止）
+      }
+    }
+  }
+
+  // 【長押し継続中の判定】（押したまま規定時間に達した瞬間に発火）
+  if (isPressing && !longPressHandled && !stallLatched) {
+    uint32_t pressDuration = now - swPressStartMs;
+
+    if (stepState == 0 && pressDuration >= LONG_PRESS_ON_MS) {
+      // 停止中に1.0秒長押し ➔ 「弱」で始動
+      longPressHandled = true;
+      stepState = 1;
+      applyStateChange(false);  // ソフトスタート有効
+    } else if (stepState > 0 && pressDuration >= LONG_PRESS_OFF_MS) {
+      // 運転中に0.8秒長押し ➔ 「停止」へ即移行
+      longPressHandled = true;
+      stepState = 0;
+      applyStateChange(true);  // 安全のため即時停止
+    }
+  }
 }
 
 void setup() {
@@ -164,6 +238,7 @@ void setup() {
 
   esc.attach(ESC_PIN, 900, 2000);
 
+  // 起動時ESC初期化待機＆赤LED点滅
   for (int i = 0; i < 4; i++) {
     setColor(255, 0, 0);
     esc.writeMicroseconds(PULSE_OFF);
@@ -179,19 +254,8 @@ void setup() {
 void loop() {
   uint32_t now = millis();
 
-  // --- スイッチ入力 ---
-  bool currentSwState = digitalRead(SW_PIN);
-  if (lastSwState == HIGH && currentSwState == LOW) {
-    if (stallLatched) {
-      stallLatched = false;
-      stepState = 0;
-    } else {
-      stepState = (stepState + 1) % 4;
-    }
-    applyStateChange(false);
-    delay(50);
-  }
-  lastSwState = currentSwState;
+  // --- スイッチ入力（案3ロジック） ---
+  handleButton(now);
 
   // --- ロック検知：ESC停止を最優先し、即座に赤表示 ---
   if (!stallLatched && isStalled()) {
@@ -212,18 +276,25 @@ void loop() {
 
   // --- LEDアニメーション ---
   if (stallLatched) {
+    // ロック異常：赤高速点滅
     if ((now / 150) % 2 == 0) setColor(255, 0, 0);
     else setColor(0, 0, 0);
+  } else if (isPressing && !longPressHandled) {
+    // 長押し受付中フィードバック（白点灯で操作中を通知）
+    setColor(255, 255, 255);
   } else {
     switch (stepState) {
       case 0:
+        // 停止待機：緑点灯
         setColor(0, 255, 0);
         break;
       case 1:
+        // 弱：青 1回点滅
         if ((now % 1000) < 100) setColor(0, 0, 255);
         else setColor(0, 0, 0);
         break;
       case 2:
+        // 中：青 2回点滅
         {
           uint32_t t = now % 1000;
           if (t < 80 || (t >= 160 && t < 240)) setColor(0, 0, 255);
@@ -231,10 +302,11 @@ void loop() {
           break;
         }
       case 3:
+        // 強：青 常時点灯
         setColor(0, 0, 255);
         break;
     }
   }
 
-  delay(5);
+  delay(2);
 }
