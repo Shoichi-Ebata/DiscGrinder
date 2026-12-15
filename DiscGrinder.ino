@@ -80,7 +80,7 @@ void setColor(byte r, byte g, byte b) {
   lastColor = c;
 
   analogWrite(LED_RED_PIN, (r * LED_BRIGHTNESS) / 255);
-  analogWrite(LED_GREEN_PIN, (g * LED_BRIGHTNESS * 0.2) / 255);
+  analogWrite(LED_GREEN_PIN, (g * LED_BRIGHTNESS * 0.5) / 255);
   analogWrite(LED_BLUE_PIN, (b * LED_BRIGHTNESS) / 255);
 }
 
